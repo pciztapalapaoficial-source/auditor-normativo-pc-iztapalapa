@@ -42,9 +42,10 @@ def obtener_api_key():
 API_KEY = obtener_api_key()
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
+# El modelo más veloz primero para respuestas en pocos segundos
 MODELOS_GEMINI = [
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-4-hydrogen",
 ]
 
@@ -208,7 +209,7 @@ def extraer_chunks_pdf(ruta_pdf, etiqueta, rango_paginas=None, chunk_size=900, o
     return chunks
 
 
-@st.cache_resource(show_spinner="📚 Descargando e indexando normativa oficial CDMX y NOMs (solo ocurre una vez)...")
+@st.cache_resource(show_spinner="📚 Descargando e indexando normativa oficial CDMX y NOMs...")
 def cargar_motor_normativo():
     docs_activos = []
     for doc in DOCUMENTOS_OFICIALES:
@@ -243,10 +244,9 @@ docs_activos, norma_chunks, bm25, tfidf, matriz_tfidf = cargar_motor_normativo()
 
 
 # =========================================================
-# 3. BÚSQUEDA HÍBRIDA + RERANKING SEMÁNTICO (GEMINI EMBEDDING)
+# 3. BÚSQUEDA HÍBRIDA + RERANKING SEMÁNTICO
 # =========================================================
 def rerank_semantico_gemini(consulta, candidatos):
-    """Usa gemini-embedding-001 (0 MB RAM local) para reordenar candidatos por similitud semántica."""
     if client is None or not candidatos:
         return None
     try:
@@ -265,11 +265,10 @@ def rerank_semantico_gemini(consulta, candidatos):
         return None
 
 
-def buscar_hibrido_normativa(consulta, top_k_final=5):
+def buscar_hibrido_normativa(consulta, top_k_final=5, usar_rerank_api=True):
     if not norma_chunks or bm25 is None:
         return [], False
 
-    # Etapa 1: Recall léxico rápido (BM25 + TF-IDF bigrama)
     scores_bm25 = bm25.get_scores(tokenizar_bm25(consulta))
     idx_bm25 = np.argsort(scores_bm25)[::-1][:20]
 
@@ -291,8 +290,7 @@ def buscar_hibrido_normativa(consulta, top_k_final=5):
     candidatos_idx = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)[:16]
     candidatos = [norma_chunks[i] for i in candidatos_idx]
 
-    # Etapa 2: Reordenamiento semántico neuronal con gemini-embedding-001
-    sims_sem = rerank_semantico_gemini(consulta, candidatos)
+    sims_sem = rerank_semantico_gemini(consulta, candidatos) if usar_rerank_api else None
     resultados = []
     if sims_sem is not None:
         for c, sim, idx in zip(candidatos, sims_sem, candidatos_idx):
@@ -302,7 +300,6 @@ def buscar_hibrido_normativa(consulta, top_k_final=5):
             resultados.append(item)
         resultados.sort(key=lambda x: x["score"], reverse=True)
         top_res = resultados[:top_k_final]
-        # Umbral de abstención semántica
         hay_sustento = len(top_res) > 0 and top_res[0]["score"] >= 0.56
     else:
         for c, idx in zip(candidatos, candidatos_idx):
@@ -319,7 +316,7 @@ def buscar_hibrido_normativa(consulta, top_k_final=5):
 # =========================================================
 # 4. LLAMADA A GEMINI API (CON FALLBACK AUTOMÁTICO)
 # =========================================================
-def llamar_gemini(sys_prompt, user_prompt, json_mode=False):
+def llamar_gemini(sys_prompt, user_prompt, json_mode=False, max_tokens=None):
     if client is None:
         raise RuntimeError(
             "Falta configurar GEMINI_API_KEY en Settings → Secrets de Streamlit Community Cloud."
@@ -331,7 +328,7 @@ def llamar_gemini(sys_prompt, user_prompt, json_mode=False):
             cfg = {
                 "system_instruction": sys_prompt,
                 "temperature": 0.0,
-                "max_output_tokens": 2200 if json_mode else 1000,
+                "max_output_tokens": max_tokens or (2600 if json_mode else 1000),
             }
             if json_mode:
                 cfg["response_mime_type"] = "application/json"
@@ -349,11 +346,16 @@ def llamar_gemini(sys_prompt, user_prompt, json_mode=False):
     raise RuntimeError(f"No se pudo obtener respuesta de Gemini. Último error: {ultimo_error}")
 
 
+def parsear_json_seguro(raw_text):
+    limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip())
+    return json.loads(limpio)
+
+
 # =========================================================
 # 5. MODO 1: CONSULTA NORMATIVA ESTRICTA
 # =========================================================
 def consultar_normativa_estricta(pregunta):
-    resultados, hay_sustento = buscar_hibrido_normativa(pregunta, top_k_final=5)
+    resultados, hay_sustento = buscar_hibrido_normativa(pregunta, top_k_final=5, usar_rerank_api=True)
     if not hay_sustento:
         return (
             "🚫 **ABSTENCIÓN AUTOMÁTICA (Sin sustento documental suficiente)**\n\n"
@@ -382,7 +384,7 @@ def consultar_normativa_estricta(pregunta):
 
 
 # =========================================================
-# 6. MODO 2: AUDITOR AUTOMÁTICO DE EXPEDIENTE PIPC (PDF)
+# 6. ROUTER INTELIGENTE + AUDITORÍA DUAL (PIPC / EVALUACIÓN DE RIESGO)
 # =========================================================
 REQUISITOS_PIPC = [
     {
@@ -421,6 +423,197 @@ REQUISITOS_PIPC = [
         "query_pipc": "carta responsabilidad corresponsabilidad ROPC registro número firma representante legal vigencia",
     },
 ]
+
+RUBROS_EVALUACION_RIESGO = [
+    "1. Identificación del Folio y Fundamentación Legal (LGIRPC / Reglamento)",
+    "2. Metodología, Coordenadas GPS y Evidencia de Campo (Mapas y Fotos)",
+    "3. Caracterización Geotécnica, Sísmica y Cuadros de Exposición",
+    "4. Congruencia Técnica entre Hallazgos y Opinión de Riesgo",
+    "5. Medidas Preventivas, Canalización a Dependencias y Seguimiento",
+    "6. Control de Calidad Editorial, Errores de Copy-Paste y Formalidades",
+]
+
+
+def clasificar_documento(paginas_texto):
+    """Clasifica automáticamente el PDF para aplicar el checklist correcto y evitar observaciones absurdas."""
+    muestra = ""
+    for p in paginas_texto[:3]:
+        muestra += f"[Pág. {p['pagina']}]: {p['texto'][:1200]}\n"
+    if len(paginas_texto) > 3:
+        muestra += f"[Última pág. {paginas_texto[-1]['pagina']}]: {paginas_texto[-1]['texto'][:1000]}\n"
+
+    sys_cls = (
+        "Eres un clasificador estricto de documentos de Protección Civil en la Ciudad de México. "
+        "Analiza el extracto del documento y clasifícalo en UNA de estas tres categorías exactas:\n"
+        '- "PIPC": Programa Interno de Protección Civil de un establecimiento, escuela, bodega, empresa u hospital '
+        "(trata sobre UIPC, brigadas, extintores, simulacros, señalización interna, ROPC).\n"
+        '- "EVALUACION_RIESGO": Evaluación técnica, opinión técnica de riesgo, inspección de campo o dictamen de Protección Civil '
+        "(por ejemplo: socavón, grieta, hundimiento, subsidencia, árbol en riesgo, talud, barda, fuga, inmueble dañado, oficio DEPC/JUDTER).\n"
+        '- "OTRO": Cualquier documento ajeno a las dos categorías anteriores.\n'
+        'Devuelve ÚNICAMENTE un objeto JSON válido con las claves: '
+        '"tipo" ("PIPC" | "EVALUACION_RIESGO" | "OTRO"), '
+        '"descripcion_corta" (1 frase clara describiendo qué es exactamente el documento) y '
+        '"subtipo_riesgo" (ej. "Socavón / Hundimiento vial", "PIPC Mediano Riesgo", "Árbol en riesgo", o "No aplica").'
+    )
+    raw, modelo = llamar_gemini(sys_cls, muestra, json_mode=True, max_tokens=250)
+    data = parsear_json_seguro(raw)
+    return (
+        str(data.get("tipo", "OTRO")).strip().upper(),
+        str(data.get("descripcion_corta", "Documento técnico")).strip(),
+        str(data.get("subtipo_riesgo", "General")).strip(),
+        modelo,
+    )
+
+
+def extraer_paginas_pdf(pdf_bytes):
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    paginas_texto = []
+    paginas_visuales = []
+    for i, page in enumerate(doc):
+        txt = limpiar_texto(page.get_text("text"))
+        if len(txt) < 60:
+            paginas_visuales.append(i + 1)
+        else:
+            paginas_texto.append({"pagina": i + 1, "texto": txt})
+    total_pags = len(doc)
+    doc.close()
+    return total_pags, paginas_texto, paginas_visuales
+
+
+def auditar_como_pipc(paginas_texto):
+    chunks_pipc = []
+    for p in paginas_texto:
+        txt = p["texto"]
+        for s in range(0, len(txt), 750):
+            chunks_pipc.append({"pagina": p["pagina"], "texto": txt[s : s + 900]})
+
+    vec_pipc = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
+    mat_pipc = vec_pipc.fit_transform([c["texto"] for c in chunks_pipc])
+
+    bloques_auditoria = []
+    pags_por_rubro = {}
+    fallback_norma = {}
+
+    for req in REQUISITOS_PIPC:
+        norma_res, _ = buscar_hibrido_normativa(req["query_norma"], top_k_final=2, usar_rerank_api=False)
+        txt_norma = "\n".join(
+            [f"({n['fuente']}, {n['referencia']}, pág. {n['pagina']}): {n['texto'][:420]}" for n in norma_res]
+        )
+        fallback_norma[req["rubro"]] = norma_res[0]["fuente"] if norma_res else "N/A"
+
+        q_p = vec_pipc.transform([req["query_pipc"]])
+        sims = cosine_similarity(q_p, mat_pipc).flatten()
+        top_idx = np.argsort(sims)[::-1][:3]
+
+        evidencia_pipc = []
+        pags_detectadas = []
+        for idx_p in top_idx:
+            if sims[idx_p] > 0.04:
+                evidencia_pipc.append(f"[PIPC Pág. {chunks_pipc[idx_p]['pagina']}]: {chunks_pipc[idx_p]['texto'][:480]}")
+                pags_detectadas.append(str(chunks_pipc[idx_p]["pagina"]))
+
+        pags_por_rubro[req["rubro"]] = ", ".join(sorted(set(pags_detectadas))) if pags_detectadas else "No detectado"
+        txt_pipc = "\n".join(evidencia_pipc) if evidencia_pipc else "NO SE ENCONTRÓ MENCIÓN EN EL EXPEDIENTE DEL PIPC."
+
+        bloques_auditoria.append(
+            f"=== RUBRO: {req['rubro']} ===\n"
+            f"NORMATIVA OFICIAL:\n{txt_norma}\n"
+            f"EVIDENCIA EN PIPC:\n{txt_pipc}\n"
+        )
+
+    fecha_hoy = datetime.now().strftime("%Y-%m-%d")
+    sys_audit = (
+        "Eres un Auditor Técnico Estricto de Programas Internos de Protección Civil (PIPC) en CDMX. "
+        "Evalúa CADA UNO de los 7 rubros proporcionados comparando la EVIDENCIA EN PIPC contra la NORMATIVA OFICIAL. "
+        "No inventes datos que no estén en el texto. Revisa con rigor si las fechas de recarga, constancias o dictámenes "
+        f"están vencidos respecto a la fecha actual ({fecha_hoy}). "
+        "Devuelve ÚNICAMENTE un arreglo JSON válido con 7 objetos, cada uno con las claves exactas: "
+        '"rubro", "estatus" (solo "CUMPLE", "PARCIAL / VENCIDO" o "FALTANTE"), '
+        '"hallazgo" (máximo 2 líneas citando pág. del PIPC y fechas si aplica) y '
+        '"base_legal" (documento y artículo/numeral exacto de la normativa proporcionada).'
+    )
+
+    raw_json, modelo_usado = llamar_gemini(sys_audit, "\n\n".join(bloques_auditoria), json_mode=True)
+    datos = parsear_json_seguro(raw_json)
+    if isinstance(datos, dict):
+        datos = next((v for v in datos.values() if isinstance(v, list)), [])
+
+    filas = []
+    for i, req in enumerate(REQUISITOS_PIPC):
+        item = datos[i] if i < len(datos) and isinstance(datos[i], dict) else {}
+        filas.append(
+            {
+                "Rubro Auditado": req["rubro"],
+                "Estatus": str(item.get("estatus", "REVISAR")).strip(),
+                "Págs.": pags_por_rubro.get(req["rubro"], "No detectado"),
+                "Hallazgo Técnico": str(item.get("hallazgo", "Sin detalle")).strip(),
+                "Fundamento / Referencia": str(item.get("base_legal", fallback_norma[req["rubro"]])).strip(),
+            }
+        )
+    return pd.DataFrame(filas), modelo_usado
+
+
+def auditar_como_evaluacion_riesgo(paginas_texto, subtipo_riesgo):
+    """Audita Evaluaciones / Opiniones Técnicas de Riesgo (socavones, grietas, arbolado, taludes, inmuebles)."""
+    texto_completo = ""
+    for p in paginas_texto:
+        bloque = f"\n--- PÁGINA {p['pagina']} ---\n{p['texto']}\n"
+        if len(texto_completo) + len(bloque) <= 22000:
+            texto_completo += bloque
+
+    # Recuperar artículos relevantes de LGIRPC y Reglamento para contrastar la fundamentación legal del oficio
+    consulta_norma = (
+        f"evaluación de riesgo opinión técnica dictamen medidas preventivas mitigación "
+        f"atribuciones alcaldía protección civil {subtipo_riesgo} artículo 14 15 18 19 97 108 149 150 213"
+    )
+    norma_res, _ = buscar_hibrido_normativa(consulta_norma, top_k_final=6, usar_rerank_api=False)
+    txt_norma = "\n".join(
+        [f"[{n['fuente']} | {n['referencia']} | Pág. {n['pagina']}]: {n['texto'][:450]}" for n in norma_res]
+    )
+
+    sys_eval = (
+        "Eres un Revisor Técnico Senior de Evaluaciones y Opiniones de Riesgo de la Dirección Ejecutiva de Protección Civil "
+        "en la Alcaldía Iztapalapa (CDMX). "
+        "NO pidas requisitos de PIPC de establecimientos (NO pidas extintores, Gas LP, brigadas ni ROPC salvo que el incidente trate de eso). "
+        "Evalúa rigurosamente el documento técnico de campo en EXACTAMENTE los 6 rubros solicitados:\n"
+        "1. Identificación del Folio y Fundamentación Legal (LGIRPC / Reglamento): verifica oficio, folio, fecha y si los artículos citados corresponden al marco legal de PC CDMX.\n"
+        "2. Metodología, Coordenadas GPS y Evidencia de Campo (Mapas y Fotos): verifica metodología, coordenadas, dimensiones/mediciones cuantitativas, mapas y anexo fotográfico.\n"
+        "3. Caracterización Geotécnica, Sísmica y Cuadros de Exposición: verifica zonificación geotécnica/sísmica, subsidencia y cuadros de exposición (naturales y antropogénicos) si aplican al fenómeno.\n"
+        "4. Congruencia Técnica entre Hallazgos y Opinión de Riesgo: analiza de forma CRÍTICA si la clasificación final (Riesgo Bajo/Medio/Alto) es técnicamente coherente con las mediciones y riesgos detectados (ej. cavidades no inspeccionadas internamente, cercanía a grietas, fugas de drenaje o inestabilidad).\n"
+        "5. Medidas Preventivas, Canalización a Dependencias y Seguimiento: verifica que las medidas asignen responsabilidades claras a las áreas competentes (Obras, Servicios Urbanos, Riesgo Geológico, Territorial), señalización preventiva y contacto de emergencia.\n"
+        "6. Control de Calidad Editorial, Errores de Copy-Paste y Formalidades: busca activamente errores de copia-pega (ej. llamar 'Unidad Habitacional' a una calle o casa), errores tipográficos técnicos (ej. 'agravamientos' en vez de 'agrietamientos', nombres mal escritos en mapas), firmas, C.C.P. y aviso de privacidad.\n\n"
+        "Devuelve ÚNICAMENTE un arreglo JSON válido con 6 objetos (en el mismo orden exacto), cada uno con las claves:\n"
+        '- "rubro": nombre exacto del rubro\n'
+        '- "estatus": solo "CORRECTO", "OBSERVACIÓN / MEJORAR" o "FALTANTE / CRÍTICO"\n'
+        '- "paginas": páginas del documento donde aparece la evidencia (ej. "1, 2, 6")\n'
+        '- "hallazgo": observación técnica concreta y útil (máximo 3 líneas, citando fragmentos literales si detectas errores o incongruencias)\n'
+        '- "referencia": artículo de la LGIRPC/Reglamento recuperado o criterio técnico aplicable.'
+    )
+
+    user_eval = (
+        f"TIPO DE FENÓMENO DETECTADO: {subtipo_riesgo}\n\n"
+        f"--- REFERENCIA NORMATIVA RECUPERADA DEL CORPUS OFICIAL ---\n{txt_norma}\n\n"
+        f"--- TEXTO COMPLETO EXTRAÍDO DEL DOCUMENTO A AUDITAR ---\n{texto_completo}"
+    )
+
+    raw_json, modelo_usado = llamar_gemini(sys_eval, user_eval, json_mode=True, max_tokens=2800)
+    datos = parsear_json_seguro(raw_json)
+    if isinstance(datos, dict):
+        datos = next((v for v in datos.values() if isinstance(v, list)), [])
+
+    filas = []
+    for i, rubro in enumerate(RUBROS_EVALUACION_RIESGO):
+        item = datos[i] if i < len(datos) and isinstance(datos[i], dict) else {}
+        filas.append(
+            {
+                "Rubro Auditado": rubro,
+                "Estatus": str(item.get("estatus", "REVISAR")).strip(),
+                "Págs.": str(item.get("paginas", "General")).strip(),
+                "Hallazgo Técnico / Observación": str(item.get("hallazgo", "Sin detalle")).strip(),
+                "Fundamento / Criterio": str(item.get("referencia", "LGIRPC CDMX / Criterio Técnico")).strip(),
+            }
+        )
+    return pd.DataFrame(filas), modelo_usado
 
 
 def crear_pipc_sintetico_bytes():
@@ -470,119 +663,42 @@ def crear_pipc_sintetico_bytes():
     return data
 
 
-def auditar_expediente_pipc(pdf_bytes):
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    chunks_pipc = []
-    paginas_ilegibles = []
-
-    for i, page in enumerate(doc):
-        txt = limpiar_texto(page.get_text("text"))
-        if len(txt) < 60:
-            paginas_ilegibles.append(i + 1)
-        else:
-            for s in range(0, len(txt), 750):
-                chunks_pipc.append({"pagina": i + 1, "texto": txt[s : s + 900]})
-    total_pags = len(doc)
-    doc.close()
-
-    if not chunks_pipc:
-        return total_pags, paginas_ilegibles, None, (
-            f"🚨 **REVISIÓN MANUAL OBLIGATORIA**: El PDF ({total_pags} páginas) parece estar escaneado como imagen "
-            "sin texto seleccionable. Aplica OCR antes de auditar automáticamente."
-        )
-
-    vec_pipc = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
-    mat_pipc = vec_pipc.fit_transform([c["texto"] for c in chunks_pipc])
-
-    bloques_auditoria = []
-    pags_por_rubro = {}
-    fallback_norma = {}
-
-    for req in REQUISITOS_PIPC:
-        norma_res, _ = buscar_hibrido_normativa(req["query_norma"], top_k_final=2)
-        txt_norma = "\n".join(
-            [f"({n['fuente']}, {n['referencia']}, pág. {n['pagina']}): {n['texto'][:420]}" for n in norma_res]
-        )
-        fallback_norma[req["rubro"]] = norma_res[0]["fuente"] if norma_res else "N/A"
-
-        q_p = vec_pipc.transform([req["query_pipc"]])
-        sims = cosine_similarity(q_p, mat_pipc).flatten()
-        top_idx = np.argsort(sims)[::-1][:3]
-
-        evidencia_pipc = []
-        pags_detectadas = []
-        for idx_p in top_idx:
-            if sims[idx_p] > 0.04:
-                evidencia_pipc.append(f"[PIPC Pág. {chunks_pipc[idx_p]['pagina']}]: {chunks_pipc[idx_p]['texto'][:480]}")
-                pags_detectadas.append(str(chunks_pipc[idx_p]["pagina"]))
-
-        pags_por_rubro[req["rubro"]] = ", ".join(sorted(set(pags_detectadas))) if pags_detectadas else "No detectado"
-        txt_pipc = "\n".join(evidencia_pipc) if evidencia_pipc else "NO SE ENCONTRÓ MENCIÓN EN EL EXPEDIENTE DEL PIPC."
-
-        bloques_auditoria.append(
-            f"=== RUBRO: {req['rubro']} ===\n"
-            f"NORMATIVA OFICIAL:\n{txt_norma}\n"
-            f"EVIDENCIA EN PIPC:\n{txt_pipc}\n"
-        )
-
-    fecha_hoy = datetime.now().strftime("%Y-%m-%d")
-    sys_audit = (
-        "Eres un Auditor Técnico Estricto de Programas Internos de Protección Civil (PIPC) en CDMX. "
-        "Evalúa CADA UNO de los 7 rubros proporcionados comparando la EVIDENCIA EN PIPC contra la NORMATIVA OFICIAL. "
-        "No inventes datos que no estén en el texto. Revisa con rigor si las fechas de recarga, constancias o dictámenes "
-        f"están vencidos respecto a la fecha actual ({fecha_hoy}). "
-        "Devuelve ÚNICAMENTE un arreglo JSON válido con 7 objetos, cada uno con las claves exactas: "
-        '"rubro", "estatus" (solo "CUMPLE", "PARCIAL / VENCIDO" o "FALTANTE"), '
-        '"hallazgo" (máximo 2 líneas citando pág. del PIPC y fechas si aplica) y '
-        '"base_legal" (documento y artículo/numeral exacto de la normativa proporcionada).'
-    )
-
-    raw_json, modelo_usado = llamar_gemini(sys_audit, "\n\n".join(bloques_auditoria), json_mode=True)
-    limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json.strip())
-    datos = json.loads(limpio)
-    if isinstance(datos, dict):
-        datos = next((v for v in datos.values() if isinstance(v, list)), [])
-
-    filas = []
-    for i, req in enumerate(REQUISITOS_PIPC):
-        item = datos[i] if i < len(datos) and isinstance(datos[i], dict) else {}
-        filas.append(
-            {
-                "Rubro Auditado": req["rubro"],
-                "Estatus": str(item.get("estatus", "REVISAR")).strip(),
-                "Págs. PIPC": pags_por_rubro.get(req["rubro"], "No detectado"),
-                "Hallazgo Técnico": str(item.get("hallazgo", "Sin detalle")).strip(),
-                "Fundamento Legal": str(item.get("base_legal", fallback_norma[req["rubro"]])).strip(),
-            }
-        )
-
-    nota = (
-        f"💡 *Control humano (Human-in-the-Loop): Pre-dictamen técnico generado con `{modelo_usado}`. "
-        "La resolución administrativa oficial requiere validación y firma del analista de Protección Civil.*"
-    )
-    return total_pags, paginas_ilegibles, pd.DataFrame(filas), nota
-
-
 # =========================================================
-# 7. INTERFAZ STREAMLIT (24/7 GRATIS)
+# 7. INTERFAZ STREAMLIT (AUDITOR INTELIGENTE DUAL)
 # =========================================================
-st.title("🛡️ Auditor Normativo Estricto (RAG Verificable)")
-st.caption("Protección Civil CDMX / Alcaldía Iztapalapa · Motor Híbrido (BM25 + TF-IDF + Gemini Embedding Reranker + Gemini API)")
+st.title("🛡️ Auditor Normativo y Técnico Inteligente (RAG Verificable)")
+st.caption("Protección Civil CDMX / Alcaldía Iztapalapa · Clasificador Automático + Motor Híbrido (BM25 + TF-IDF + Gemini API)")
 
 with st.expander(f"📚 Corpus oficial activo ({len(docs_activos)}/{len(DOCUMENTOS_OFICIALES)} documentos · {len(norma_chunks)} fragmentos)", expanded=False):
     for d in docs_activos:
         st.markdown(f"- ✅ **{d['etiqueta']}**")
+    st.caption("Última verificación normativa: Diciembre 2026")
 
 if not API_KEY:
     st.error("⚠️ Falta configurar `GEMINI_API_KEY` en **Settings → Secrets** de Streamlit Community Cloud.")
 
-tab1, tab2 = st.tabs(["📋 Auditar Expediente PIPC (PDF)", "⚖️ Consulta Normativa Estricta"])
+tab1, tab2 = st.tabs(["📋 Auditar Documento (PIPC o Evaluación de Riesgo)", "⚖️ Consulta Normativa Estricta"])
 
 with tab1:
-    st.write("Sube un PDF de un PIPC (anonimizado o sintético) para generar su **Matriz de Cumplimiento** con citas legales y alertas de páginas ilegibles.")
+    st.write(
+        "Sube un **PIPC de establecimiento** o una **Evaluación / Opinión Técnica de Riesgo** (socavón, grieta, "
+        "hundimiento, árbol, talud, inmueble). El sistema detecta automáticamente qué tipo de documento es y aplica la matriz correcta."
+    )
+    st.caption("🔒 *Buenas prácticas (LGPDPPSO): Para pruebas con documentos reales, evita incluir teléfonos o datos personales sensibles de ciudadanos.*")
+
+    modo_sel = st.radio(
+        "Modo de auditoría:",
+        [
+            "🤖 Auto-detectar tipo de documento (Recomendado)",
+            "🏢 Forzar modo PIPC (Establecimiento / Inmueble)",
+            "🌍 Forzar modo Evaluación / Opinión Técnica de Riesgo (Campo)",
+        ],
+        horizontal=True,
+    )
+
     col1, col2 = st.columns([2, 1])
     with col1:
-        archivo = st.file_uploader("Subir PIPC en PDF", type=["pdf"])
+        archivo = st.file_uploader("Subir PDF (PIPC u Oficio de Evaluación Técnica)", type=["pdf"])
     with col2:
         st.write("")
         st.write("")
@@ -590,6 +706,7 @@ with tab1:
         btn_prueba = st.button("🧪 Probar con PIPC Sintético", use_container_width=True)
 
     pdf_a_procesar = None
+    forzar_prueba = False
     if btn_auditar:
         if archivo is None:
             st.warning("Primero sube un archivo PDF o usa el botón de PIPC Sintético.")
@@ -597,23 +714,65 @@ with tab1:
             pdf_a_procesar = archivo.read()
     elif btn_prueba:
         pdf_a_procesar = crear_pipc_sintetico_bytes()
+        forzar_prueba = True
 
     if pdf_a_procesar is not None:
-        with st.spinner("⚖️ Cruzando expediente contra la normativa oficial CDMX y NOMs..."):
+        with st.spinner("🔎 Identificando tipo de documento y cruzando contra normativa oficial..."):
             try:
-                total_pags, ilegibles, df_res, nota = auditar_expediente_pipc(pdf_a_procesar)
-                st.subheader(f"📋 Reporte de Auditoría PIPC ({total_pags} páginas analizadas)")
-                if ilegibles:
-                    st.warning(
-                        f"⚠️ **ALERTA OCR — REVISIÓN MANUAL OBLIGATORIA EN PÁGINAS:** `{ilegibles}` "
-                        "(bajo texto extraíble; posibles anexos escaneados, planos o firmas)."
+                total_pags, paginas_texto, paginas_visuales = extraer_paginas_pdf(pdf_a_procesar)
+
+                if not paginas_texto:
+                    st.error(
+                        f"🚨 **REVISIÓN MANUAL OBLIGATORIA**: El PDF ({total_pags} páginas) está completamente escaneado "
+                        "como imagen sin texto seleccionable. Aplica OCR antes de auditar automáticamente."
                     )
                 else:
-                    st.success("✅ Todas las páginas contienen texto digital legible.")
+                    # Paso 1: Clasificador automático (Router)
+                    if forzar_prueba or "Forzar modo PIPC" in modo_sel:
+                        tipo_doc = "PIPC"
+                        desc_doc = "Programa Interno de Protección Civil (PIPC)"
+                        subtipo = "Establecimiento / Inmueble"
+                    elif "Forzar modo Evaluación" in modo_sel:
+                        tipo_doc = "EVALUACION_RIESGO"
+                        desc_doc = "Evaluación / Opinión Técnica de Riesgo en campo"
+                        subtipo = "Inspección de riesgo en campo"
+                    else:
+                        tipo_doc, desc_doc, subtipo, _ = clasificar_documento(paginas_texto)
 
-                if df_res is not None:
-                    st.dataframe(df_res, use_container_width=True, hide_index=True)
-                st.info(nota)
+                    # Banner de clasificación detectada
+                    if tipo_doc == "PIPC":
+                        st.success(f"🏷️ **Documento detectado: PIPC (Programa Interno de Protección Civil)** — *{desc_doc}*")
+                        df_res, modelo_usado = auditar_como_pipc(paginas_texto)
+                        titulo_rep = f"📋 Matriz de Cumplimiento PIPC ({total_pags} páginas analizadas)"
+                    elif tipo_doc == "EVALUACION_RIESGO":
+                        st.info(f"🏷️ **Documento detectado: Evaluación / Opinión Técnica de Riesgo ({subtipo})** — *{desc_doc}*")
+                        df_res, modelo_usado = auditar_como_evaluacion_riesgo(paginas_texto, subtipo)
+                        titulo_rep = f"🌍 Control de Calidad — Evaluación Técnica de Riesgo ({total_pags} páginas analizadas)"
+                    else:
+                        st.warning(
+                            f"🚫 **DOCUMENTO FUERA DE ALCANCE AUTOMÁTICO**\n\n"
+                            f"**Detectado como:** {desc_doc}.\n\n"
+                            "Para evitar observaciones erróneas o absurdas, el auditor se detuvo porque este archivo no "
+                            "corresponde a un **PIPC** ni a una **Evaluación Técnica de Riesgo de Protección Civil**. "
+                            "Si consideras que sí lo es, selecciona manualmente el modo correcto arriba."
+                        )
+                        df_res = None
+
+                    if df_res is not None:
+                        st.subheader(titulo_rep)
+                        if paginas_visuales:
+                            st.warning(
+                                f"ℹ️ **PÁGINAS VISUALES / SIN TEXTO SELECCIONABLE:** `{paginas_visuales}` "
+                                "(posibles mapas, anexos fotográficos o escaneos — requieren inspección visual del analista)."
+                            )
+                        else:
+                            st.success("✅ Todas las páginas contienen texto digital legible.")
+
+                        st.dataframe(df_res, use_container_width=True, hide_index=True)
+                        st.info(
+                            f"💡 *Control humano (Human-in-the-Loop): Pre-dictamen técnico generado con `{modelo_usado}`. "
+                            "La resolución administrativa oficial requiere validación y firma del analista de Protección Civil.*"
+                        )
             except Exception as e:
                 st.error(f"⚠️ Error al ejecutar la auditoría: {e}")
 
