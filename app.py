@@ -111,6 +111,16 @@ DOCUMENTOS_OFICIALES = [
         ],
         "rango_paginas": None,
     },
+    {
+        "nombre": "NADF_001_RNAT_2015.pdf",
+        "etiqueta": "NADF-001-RNAT-2015 (Poda, Derribo, Trasplante y Restitución de Árboles CDMX)",
+        "urls": [
+            "https://paot.org.mx/centro/reglamentos/df/pdf/2018/NADF-001.pdf",
+            "http://legismex.mty.itesm.mx/estados/ley-df/DF-N-NADF-001-RNAT-2016_04.pdf",
+        ],
+        # En la Gaceta Oficial CDMX del 01-abr-2016, la NADF-001-RNAT-2015 abarca exactamente de la pág. 8 a la 46
+        "rango_paginas": (8, 46),
+    },
 ]
 
 HEADERS = {
@@ -119,7 +129,7 @@ HEADERS = {
 
 
 # =========================================================
-# 2. DESCARGA AUTOMÁTICA 7/7 E INDEXACIÓN (CON CACHÉ)
+# 2. DESCARGA AUTOMÁTICA 8/8 E INDEXACIÓN (CON CACHÉ)
 # =========================================================
 def limpiar_texto(texto):
     return re.sub(r"\s+", " ", texto).strip()
@@ -209,7 +219,7 @@ def extraer_chunks_pdf(ruta_pdf, etiqueta, rango_paginas=None, chunk_size=900, o
     return chunks
 
 
-@st.cache_resource(show_spinner="📚 Descargando e indexando normativa oficial CDMX y NOMs...")
+@st.cache_resource(show_spinner="📚 Descargando e indexando normativa oficial CDMX, NOMs y NADF...")
 def cargar_motor_normativo():
     docs_activos = []
     for doc in DOCUMENTOS_OFICIALES:
@@ -234,7 +244,7 @@ def cargar_motor_normativo():
     textos_index = [f"{c['fuente']} {c['referencia']} {c['texto']}" for c in norma_chunks]
     bm25 = BM25Okapi([tokenizar_bm25(t) for t in textos_index]) if norma_chunks else None
 
-    tfidf = TfidfVectorizer(ngram_range=(1, 2), max_features=35000, sublinear_tf=True)
+    tfidf = TfidfVectorizer(ngram_range=(1, 2), max_features=40000, sublinear_tf=True)
     matriz_tfidf = tfidf.fit_transform(textos_index) if norma_chunks else None
 
     return docs_activos, norma_chunks, bm25, tfidf, matriz_tfidf
@@ -374,7 +384,7 @@ def consultar_normativa_estricta(pregunta):
         "REGLAS INQUEBRANTABLES:\n"
         "1. Responde ÚNICAMENTE usando la información explícita en las FUENTES proporcionadas.\n"
         "2. Si las fuentes no responden exactamente la pregunta, responde literalmente: 'NO HAY SUSTENTO SUFICIENTE EN EL CORPUS CONSULTADO'.\n"
-        "3. Cita siempre el documento, artículo/numeral y número de página exacto entre corchetes, por ejemplo: [NOM-002-STPS-2010 | Pág. 8].\n"
+        "3. Cita siempre el documento, artículo/numeral y número de página exacto entre corchetes, por ejemplo: [NOM-002-STPS-2010 | Pág. 8] o [NADF-001-RNAT-2015 | Pág. 25].\n"
         "4. Incluye al menos una cita textual breve entre comillas extraída directamente de las fuentes.\n"
         "5. Redacta en formato técnico claro: a) Sustento normativo exacto, b) Criterio de cumplimiento / medida correctiva."
     )
@@ -425,9 +435,9 @@ REQUISITOS_PIPC = [
 ]
 
 RUBROS_EVALUACION_RIESGO = [
-    "1. Identificación del Folio y Fundamentación Legal (LGIRPC / Reglamento)",
+    "1. Identificación del Folio y Fundamentación Legal (LGIRPC / Reglamento / NADF)",
     "2. Metodología, Coordenadas GPS y Evidencia de Campo (Mapas y Fotos)",
-    "3. Caracterización Geotécnica, Sísmica y Cuadros de Exposición",
+    "3. Caracterización Geotécnica, Sísmica, Ambiental y Cuadros de Exposición",
     "4. Congruencia Técnica entre Hallazgos y Opinión de Riesgo",
     "5. Medidas Preventivas, Canalización a Dependencias y Seguimiento",
     "6. Control de Calidad Editorial, Errores de Copy-Paste y Formalidades",
@@ -448,12 +458,12 @@ def clasificar_documento(paginas_texto):
         '- "PIPC": Programa Interno de Protección Civil de un establecimiento, escuela, bodega, empresa u hospital '
         "(trata sobre UIPC, brigadas, extintores, simulacros, señalización interna, ROPC).\n"
         '- "EVALUACION_RIESGO": Evaluación técnica, opinión técnica de riesgo, inspección de campo o dictamen de Protección Civil '
-        "(por ejemplo: socavón, grieta, hundimiento, subsidencia, árbol en riesgo, talud, barda, fuga, inmueble dañado, oficio DEPC/JUDTER).\n"
+        "(por ejemplo: socavón, grieta, hundimiento, subsidencia, árbol en riesgo, poda/derribo, talud, barda, fuga, inmueble dañado, oficio DEPC/JUDTER).\n"
         '- "OTRO": Cualquier documento ajeno a las dos categorías anteriores.\n'
         'Devuelve ÚNICAMENTE un objeto JSON válido con las claves: '
         '"tipo" ("PIPC" | "EVALUACION_RIESGO" | "OTRO"), '
         '"descripcion_corta" (1 frase clara describiendo qué es exactamente el documento) y '
-        '"subtipo_riesgo" (ej. "Socavón / Hundimiento vial", "PIPC Mediano Riesgo", "Árbol en riesgo", o "No aplica").'
+        '"subtipo_riesgo" (ej. "Socavón / Hundimiento vial", "Árbol en riesgo / NADF-001", "PIPC Mediano Riesgo", o "No aplica").'
     )
     raw, modelo = llamar_gemini(sys_cls, muestra, json_mode=True, max_tokens=250)
     data = parsear_json_seguro(raw)
@@ -554,40 +564,61 @@ def auditar_como_pipc(paginas_texto):
 
 
 def auditar_como_evaluacion_riesgo(paginas_texto, subtipo_riesgo):
-    """Audita Evaluaciones / Opiniones Técnicas de Riesgo (socavones, grietas, arbolado, taludes, inmuebles)."""
+    """Audita Evaluaciones / Opiniones Técnicas de Riesgo (socavones, grietas, arbolado NADF-001, taludes, inmuebles)."""
     texto_completo = ""
     for p in paginas_texto:
         bloque = f"\n--- PÁGINA {p['pagina']} ---\n{p['texto']}\n"
         if len(texto_completo) + len(bloque) <= 22000:
             texto_completo += bloque
 
-    # Recuperar artículos relevantes de LGIRPC y Reglamento para contrastar la fundamentación legal del oficio
+    # Detectar si hay arbolado involucrado para incorporar automáticamente la NADF-001-RNAT-2015
+    hay_arbol = any(
+        pal in texto_completo.lower()
+        for pal in ["árbol", "arbol", "arbóreo", "arboreo", "poda", "derribo", "raíz", "raiz", "radicular", "ficus", "tocón", "copa"]
+    )
     consulta_norma = (
         f"evaluación de riesgo opinión técnica dictamen medidas preventivas mitigación "
         f"atribuciones alcaldía protección civil {subtipo_riesgo} artículo 14 15 18 19 97 108 149 150 213"
     )
-    norma_res, _ = buscar_hibrido_normativa(consulta_norma, top_k_final=6, usar_rerank_api=False)
+    norma_res, _ = buscar_hibrido_normativa(consulta_norma, top_k_final=4, usar_rerank_api=False)
+
+    if hay_arbol:
+        arbol_res, _ = buscar_hibrido_normativa(
+            "NADF-001-RNAT-2015 poda derribo trasplante raíces riesgo afectación infraestructura dictamen técnico",
+            top_k_final=3,
+            usar_rerank_api=False,
+        )
+        norma_res.extend(arbol_res)
+
     txt_norma = "\n".join(
         [f"[{n['fuente']} | {n['referencia']} | Pág. {n['pagina']}]: {n['texto'][:450]}" for n in norma_res]
+    )
+
+    nota_arbol_prompt = (
+        "IMPORTANTE: El documento menciona elementos arbóreos o raíces; verifica si aplica citar o canalizar "
+        "bajo la norma ambiental NADF-001-RNAT-2015 (dictamen técnico de poda de raíces, poda o derribo por riesgo/afectación a infraestructura).\n"
+        if hay_arbol
+        else ""
     )
 
     sys_eval = (
         "Eres un Revisor Técnico Senior de Evaluaciones y Opiniones de Riesgo de la Dirección Ejecutiva de Protección Civil "
         "en la Alcaldía Iztapalapa (CDMX). "
         "NO pidas requisitos de PIPC de establecimientos (NO pidas extintores, Gas LP, brigadas ni ROPC salvo que el incidente trate de eso). "
+        f"{nota_arbol_prompt}"
         "Evalúa rigurosamente el documento técnico de campo en EXACTAMENTE los 6 rubros solicitados:\n"
-        "1. Identificación del Folio y Fundamentación Legal (LGIRPC / Reglamento): verifica oficio, folio, fecha y si los artículos citados corresponden al marco legal de PC CDMX.\n"
+        "1. Identificación del Folio y Fundamentación Legal (LGIRPC / Reglamento / NADF): verifica oficio, folio, fecha y si los artículos citados corresponden al marco legal de PC CDMX (y NADF-001-RNAT-2015 si hay arbolado en riesgo o afectando infraestructura).\n"
         "2. Metodología, Coordenadas GPS y Evidencia de Campo (Mapas y Fotos): verifica metodología, coordenadas, dimensiones/mediciones cuantitativas, mapas y anexo fotográfico.\n"
-        "3. Caracterización Geotécnica, Sísmica y Cuadros de Exposición: verifica zonificación geotécnica/sísmica, subsidencia y cuadros de exposición (naturales y antropogénicos) si aplican al fenómeno.\n"
-        "4. Congruencia Técnica entre Hallazgos y Opinión de Riesgo: analiza de forma CRÍTICA si la clasificación final (Riesgo Bajo/Medio/Alto) es técnicamente coherente con las mediciones y riesgos detectados (ej. cavidades no inspeccionadas internamente, cercanía a grietas, fugas de drenaje o inestabilidad).\n"
-        "5. Medidas Preventivas, Canalización a Dependencias y Seguimiento: verifica que las medidas asignen responsabilidades claras a las áreas competentes (Obras, Servicios Urbanos, Riesgo Geológico, Territorial), señalización preventiva y contacto de emergencia.\n"
+        "3. Caracterización Geotécnica, Sísmica, Ambiental y Cuadros de Exposición: verifica zonificación geotécnica/sísmica, subsidencia, especie/estado del arbolado si aplica y cuadros de exposición (naturales y antropogénicos).\n"
+        "4. Congruencia Técnica entre Hallazgos y Opinión de Riesgo: analiza de forma CRÍTICA si la clasificación final (Riesgo Bajo/Medio/Alto) es técnicamente coherente con las mediciones y riesgos detectados (ej. cavidades no inspeccionadas internamente, cercanía a grietas, fugas de drenaje, inclinación/raíces o inestabilidad).\n"
+        "5. Medidas Preventivas, Canalización a Dependencias y Seguimiento: verifica que las medidas asignen responsabilidades claras a las áreas competentes (Obras, Servicios Urbanos, Riesgo Geológico, Medio Ambiente/Parques y Jardines si hay árbol, Territorial), señalización preventiva y contacto de emergencia.\n"
         "6. Control de Calidad Editorial, Errores de Copy-Paste y Formalidades: busca activamente errores de copia-pega (ej. llamar 'Unidad Habitacional' a una calle o casa), errores tipográficos técnicos (ej. 'agravamientos' en vez de 'agrietamientos', nombres mal escritos en mapas), firmas, C.C.P. y aviso de privacidad.\n\n"
         "Devuelve ÚNICAMENTE un arreglo JSON válido con 6 objetos (en el mismo orden exacto), cada uno con las claves:\n"
         '- "rubro": nombre exacto del rubro\n'
         '- "estatus": solo "CORRECTO", "OBSERVACIÓN / MEJORAR" o "FALTANTE / CRÍTICO"\n'
         '- "paginas": páginas del documento donde aparece la evidencia (ej. "1, 2, 6")\n'
         '- "hallazgo": observación técnica concreta y útil (máximo 3 líneas, citando fragmentos literales si detectas errores o incongruencias)\n'
-        '- "referencia": artículo de la LGIRPC/Reglamento recuperado o criterio técnico aplicable.'
+        '- "referencia": artículo de la LGIRPC/Reglamento/NADF-001 recuperado o criterio técnico aplicable.'
     )
 
     user_eval = (
@@ -610,7 +641,7 @@ def auditar_como_evaluacion_riesgo(paginas_texto, subtipo_riesgo):
                 "Estatus": str(item.get("estatus", "REVISAR")).strip(),
                 "Págs.": str(item.get("paginas", "General")).strip(),
                 "Hallazgo Técnico / Observación": str(item.get("hallazgo", "Sin detalle")).strip(),
-                "Fundamento / Criterio": str(item.get("referencia", "LGIRPC CDMX / Criterio Técnico")).strip(),
+                "Fundamento / Criterio": str(item.get("referencia", "LGIRPC CDMX / NADF-001 / Criterio Técnico")).strip(),
             }
         )
     return pd.DataFrame(filas), modelo_usado
@@ -682,7 +713,7 @@ tab1, tab2 = st.tabs(["📋 Auditar Documento (PIPC o Evaluación de Riesgo)", "
 with tab1:
     st.write(
         "Sube un **PIPC de establecimiento** o una **Evaluación / Opinión Técnica de Riesgo** (socavón, grieta, "
-        "hundimiento, árbol, talud, inmueble). El sistema detecta automáticamente qué tipo de documento es y aplica la matriz correcta."
+        "hundimiento, árbol en riesgo, talud, inmueble). El sistema detecta automáticamente qué tipo de documento es y aplica la matriz correcta."
     )
     st.caption("🔒 *Buenas prácticas (LGPDPPSO): Para pruebas con documentos reales, evita incluir teléfonos o datos personales sensibles de ciudadanos.*")
 
@@ -782,6 +813,7 @@ with tab2:
         "¿Qué requisitos establece la NOM-002-STPS-2010 sobre la cantidad de extintores por superficie y distancia máxima a la ruta de evacuación?",
         "¿Cuándo está obligado un establecimiento mercantil o industria en CDMX a contar con Dictamen Técnico de prevención de incendios de Bomberos?",
         "¿Qué distancia mínima debe existir entre la boca de toma de Gas LP y una flama o fuente de ignición según la NOM-004-SEDG-2004?",
+        "¿Qué criterios establece la NADF-001-RNAT-2015 para autorizar el derribo o poda de raíces de un árbol por riesgo o afectación a infraestructura?",
         "¿Cuál es la multa por estacionarse en doble fila en Monterrey?",
     ]
     ej_col = st.selectbox("O elige una consulta de ejemplo:", ["(Escribir mi propia consulta)"] + ejemplos)
@@ -790,7 +822,7 @@ with tab2:
     pregunta = st.text_area(
         "Consulta técnica o hallazgo de inspección",
         value=valor_inicial,
-        placeholder="Ej. ¿Cada cuántos metros cuadrados debe colocarse un extintor?",
+        placeholder="Ej. ¿Qué requisitos pide la NADF-001-RNAT-2015 para derribar un árbol de alto riesgo?",
         height=100,
     )
     if st.button("⚖️ Consultar Normativa", type="primary"):
