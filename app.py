@@ -1,0 +1,645 @@
+import os
+import re
+import json
+from datetime import datetime
+import streamlit as st
+import pymupdf
+import requests
+import urllib3
+import numpy as np
+import pandas as pd
+from curl_cffi import requests as cffi_requests
+from rank_bm25 import BM25Okapi
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from google import genai
+from google.genai import types
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+st.set_page_config(
+    page_title="Auditor Normativo RAG - PC Iztapalapa",
+    page_icon="🛡️",
+    layout="wide",
+)
+
+# =========================================================
+# 1. CONFIGURACIÓN Y CLIENTE GEMINI (API GRATUITA)
+# =========================================================
+CORPUS_DIR = "./corpus_normativo"
+os.makedirs(CORPUS_DIR, exist_ok=True)
+
+
+def obtener_api_key():
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+API_KEY = obtener_api_key()
+client = genai.Client(api_key=API_KEY) if API_KEY else None
+
+MODELOS_GEMINI = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+]
+
+DOCUMENTOS_OFICIALES = [
+    {
+        "nombre": "LGIRPC_CDMX.pdf",
+        "etiqueta": "LGIRPC CDMX (Ley de Gestión Integral de Riesgos)",
+        "urls": [
+            "https://paot.org.mx/centro/leyes/df/pdf/2023/LEY_GEST_RIESGO_PROTECC_CIVIL_CDMX_28_04_2023.pdf",
+            "https://www.congresocdmx.gob.mx/archivos/legislativas/Ley_Gestion_Integral_Riesgos_Proteccion_Civil_CDMX.pdf",
+        ],
+        "rango_paginas": None,
+    },
+    {
+        "nombre": "Reglamento_LGIRPC_CDMX.pdf",
+        "etiqueta": "Reglamento LGIRPC CDMX",
+        "urls": [
+            "https://paot.org.mx/centro/reglamentos/df/pdf/2023/RGTO_LEY_GEST_INT_RIES_PROT_CIVIL_15_12_2023.pdf",
+            "http://www.aao.gob.mx/LTAIPRC_ALCALDIA/2022/Art124/Fr01/Reglamentos/REGLAMENTO_DE_LA_LEY_DE_GESTION_INTEGRAL_DE_RIESGOS_Y_PROTECCION_CIVIL_DE_LA_CIUDAD_DE_MEXICO.pdf",
+        ],
+        "rango_paginas": None,
+    },
+    {
+        "nombre": "Reforma_Reglamento_2024.pdf",
+        "etiqueta": "Reforma Reglamento LGIRPC CDMX (24-jun-2024)",
+        "urls": [
+            "https://paot.org.mx/centro/reglamentos/df/pdf/2024/GOCDMX_24_06_2024_RGTP_PRO.pdf",
+        ],
+        "rango_paginas": None,
+    },
+    {
+        "nombre": "TR_SGIRPC_PIPC_EST_2024.pdf",
+        "etiqueta": "TR-SGIRPC-PIPC-EST-002-3-2024 (Términos de Referencia PIPC CDMX)",
+        "urls": [
+            "https://data.consejeria.cdmx.gob.mx/portal_old/uploads/gacetas/80c4745e5459497c76244f206ad7ebde.pdf",
+        ],
+        "rango_paginas": (416, 498),
+    },
+    {
+        "nombre": "NOM_002_STPS_2010.pdf",
+        "etiqueta": "NOM-002-STPS-2010 (Prevención contra Incendios)",
+        "urls": [
+            "https://www.stps.gob.mx/bp/secciones/dgsst/normatividad/normas/nom-002.pdf",
+            "https://www.uaem.mx/progau/archivos/Marco/NOM-%20MEX/N12.-%20NOM-002-STPS-2010.PDF",
+        ],
+        "rango_paginas": None,
+    },
+    {
+        "nombre": "NOM_003_SEGOB_2011.pdf",
+        "etiqueta": "NOM-003-SEGOB-2011 (Señales y Avisos de PC)",
+        "urls": [
+            "https://www.gob.mx/cms/uploads/attachment/file/138413/NOM-003-SEGOB-2011.pdf",
+            "https://www.cenapred.unam.mx/es/Publicaciones/archivos/248-NORMAOFICIALMEXICANANOM-003-SEGOB-2011,SEALESYAVISOSPARAPROTECCINCIVIL.PDF",
+        ],
+        "rango_paginas": None,
+    },
+    {
+        "nombre": "NOM_004_SEDG_2004.pdf",
+        "etiqueta": "NOM-004-SEDG-2004 (Instalaciones de Gas L.P.)",
+        "urls": [
+            "https://www.gob.mx/cms/uploads/attachment/file/138730/NOM-004-SEDG-2004.pdf",
+            "https://uiet.edu.mx/docs/dptEstadisticaE/NOM/NOM-004-SEDG-2004.pdf",
+        ],
+        "rango_paginas": None,
+    },
+]
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+}
+
+
+# =========================================================
+# 2. DESCARGA AUTOMÁTICA 7/7 E INDEXACIÓN (CON CACHÉ)
+# =========================================================
+def limpiar_texto(texto):
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+def tokenizar_bm25(texto):
+    return re.findall(r"\w+", texto.lower())
+
+
+def descargar_pdf_resiliente(url, destino):
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=25, verify=False)
+        if r.status_code == 200 and r.content.lstrip()[:4] == b"%PDF" and len(r.content) > 10000:
+            with open(destino, "wb") as f:
+                f.write(r.content)
+            return True
+    except Exception:
+        pass
+
+    try:
+        r = cffi_requests.get(url, impersonate="chrome124", timeout=25, verify=False)
+        if r.status_code == 200 and r.content.lstrip()[:4] == b"%PDF" and len(r.content) > 10000:
+            with open(destino, "wb") as f:
+                f.write(r.content)
+            return True
+    except Exception:
+        pass
+
+    try:
+        api = requests.get(f"https://archive.org/wayback/available?url={url}", timeout=20).json()
+        snap = api.get("archived_snapshots", {}).get("closest", {})
+        if snap.get("available") and snap.get("url"):
+            raw_url = re.sub(r"(/web/\d+)/", r"\1id_/", snap["url"])
+            r = requests.get(raw_url, timeout=40)
+            if r.status_code == 200 and r.content.lstrip()[:4] == b"%PDF" and len(r.content) > 10000:
+                with open(destino, "wb") as f:
+                    f.write(r.content)
+                return True
+    except Exception:
+        pass
+
+    return False
+
+
+def extraer_chunks_pdf(ruta_pdf, etiqueta, rango_paginas=None, chunk_size=900, overlap=180):
+    doc = pymupdf.open(ruta_pdf)
+    total_pags = len(doc)
+    inicio = (rango_paginas[0] - 1) if rango_paginas else 0
+    fin = min(rango_paginas[1], total_pags) if rango_paginas else total_pags
+
+    chunks = []
+    ultimo_articulo = "General / Encabezado"
+
+    for num_pag in range(inicio, fin):
+        texto = limpiar_texto(doc[num_pag].get_text("text"))
+        if len(texto) < 40:
+            continue
+
+        matches_art = re.findall(
+            r"(?:Artículo|ARTÍCULO|Art\.)\s+\d+[A-Za-z\sBIS TER QUATER]*|(?:\b\d+\.\d+(?:\.\d+)?\b)",
+            texto,
+        )
+        if matches_art:
+            ultimo_articulo = matches_art[0].strip()
+
+        start = 0
+        while start < len(texto):
+            end = start + chunk_size
+            fragmento = texto[start:end]
+            art_local = re.findall(
+                r"(?:Artículo|ARTÍCULO|Art\.)\s+\d+(?:\s+(?:BIS|TER|QUATER))?",
+                fragmento,
+            )
+            ref_art = art_local[0].strip() if art_local else ultimo_articulo
+            chunks.append(
+                {
+                    "texto": fragmento,
+                    "fuente": etiqueta,
+                    "pagina": num_pag + 1,
+                    "referencia": ref_art,
+                }
+            )
+            if end >= len(texto):
+                break
+            start += chunk_size - overlap
+    doc.close()
+    return chunks
+
+
+@st.cache_resource(show_spinner="📚 Descargando e indexando normativa oficial CDMX y NOMs (solo ocurre una vez)...")
+def cargar_motor_normativo():
+    docs_activos = []
+    for doc in DOCUMENTOS_OFICIALES:
+        destino = os.path.join(CORPUS_DIR, doc["nombre"])
+        if os.path.exists(destino) and os.path.getsize(destino) > 10000:
+            item = doc.copy()
+            item["ruta"] = destino
+            docs_activos.append(item)
+            continue
+
+        for url in doc["urls"]:
+            if descargar_pdf_resiliente(url, destino):
+                item = doc.copy()
+                item["ruta"] = destino
+                docs_activos.append(item)
+                break
+
+    norma_chunks = []
+    for d in docs_activos:
+        norma_chunks.extend(extraer_chunks_pdf(d["ruta"], d["etiqueta"], d["rango_paginas"]))
+
+    textos_index = [f"{c['fuente']} {c['referencia']} {c['texto']}" for c in norma_chunks]
+    bm25 = BM25Okapi([tokenizar_bm25(t) for t in textos_index]) if norma_chunks else None
+
+    tfidf = TfidfVectorizer(ngram_range=(1, 2), max_features=35000, sublinear_tf=True)
+    matriz_tfidf = tfidf.fit_transform(textos_index) if norma_chunks else None
+
+    return docs_activos, norma_chunks, bm25, tfidf, matriz_tfidf
+
+
+docs_activos, norma_chunks, bm25, tfidf, matriz_tfidf = cargar_motor_normativo()
+
+
+# =========================================================
+# 3. BÚSQUEDA HÍBRIDA + RERANKING SEMÁNTICO (GEMINI EMBEDDING)
+# =========================================================
+def rerank_semantico_gemini(consulta, candidatos):
+    """Usa gemini-embedding-001 (0 MB RAM local) para reordenar candidatos por similitud semántica."""
+    if client is None or not candidatos:
+        return None
+    try:
+        textos = [consulta] + [f"{c['fuente']} {c['referencia']}. {c['texto']}" for c in candidatos]
+        resp = client.models.embed_content(
+            model="gemini-embedding-001",
+            contents=textos,
+            config=types.EmbedContentConfig(output_dimensionality=768),
+        )
+        vecs = np.array([e.values for e in resp.embeddings], dtype="float32")
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-10
+        vecs = vecs / norms
+        sims = np.dot(vecs[1:], vecs[0])
+        return [float(s) for s in sims]
+    except Exception:
+        return None
+
+
+def buscar_hibrido_normativa(consulta, top_k_final=5):
+    if not norma_chunks or bm25 is None:
+        return [], False
+
+    # Etapa 1: Recall léxico rápido (BM25 + TF-IDF bigrama)
+    scores_bm25 = bm25.get_scores(tokenizar_bm25(consulta))
+    idx_bm25 = np.argsort(scores_bm25)[::-1][:20]
+
+    q_vec = tfidf.transform([consulta])
+    scores_tfidf = cosine_similarity(q_vec, matriz_tfidf).flatten()
+    idx_tfidf = np.argsort(scores_tfidf)[::-1][:20]
+
+    rrf_scores = {}
+    for rank, idx in enumerate(idx_bm25):
+        if scores_bm25[idx] > 0:
+            rrf_scores[idx] = rrf_scores.get(idx, 0) + 1 / (60 + rank)
+    for rank, idx in enumerate(idx_tfidf):
+        if scores_tfidf[idx] > 0:
+            rrf_scores[idx] = rrf_scores.get(idx, 0) + 1 / (60 + rank)
+
+    if not rrf_scores:
+        return [], False
+
+    candidatos_idx = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)[:16]
+    candidatos = [norma_chunks[i] for i in candidatos_idx]
+
+    # Etapa 2: Reordenamiento semántico neuronal con gemini-embedding-001
+    sims_sem = rerank_semantico_gemini(consulta, candidatos)
+    resultados = []
+    if sims_sem is not None:
+        for c, sim, idx in zip(candidatos, sims_sem, candidatos_idx):
+            item = c.copy()
+            item["score"] = sim
+            item["tfidf"] = float(scores_tfidf[idx])
+            resultados.append(item)
+        resultados.sort(key=lambda x: x["score"], reverse=True)
+        top_res = resultados[:top_k_final]
+        # Umbral de abstención semántica
+        hay_sustento = len(top_res) > 0 and top_res[0]["score"] >= 0.56
+    else:
+        for c, idx in zip(candidatos, candidatos_idx):
+            item = c.copy()
+            item["score"] = float(scores_tfidf[idx])
+            resultados.append(item)
+        resultados.sort(key=lambda x: x["score"], reverse=True)
+        top_res = resultados[:top_k_final]
+        hay_sustento = len(top_res) > 0 and top_res[0]["score"] >= 0.08
+
+    return top_res, hay_sustento
+
+
+# =========================================================
+# 4. LLAMADA A GEMINI API (CON FALLBACK AUTOMÁTICO)
+# =========================================================
+def llamar_gemini(sys_prompt, user_prompt, json_mode=False):
+    if client is None:
+        raise RuntimeError(
+            "Falta configurar GEMINI_API_KEY en Settings → Secrets de Streamlit Community Cloud."
+        )
+
+    ultimo_error = None
+    for modelo in MODELOS_GEMINI:
+        try:
+            cfg = {
+                "system_instruction": sys_prompt,
+                "temperature": 0.0,
+                "max_output_tokens": 2200 if json_mode else 1000,
+            }
+            if json_mode:
+                cfg["response_mime_type"] = "application/json"
+
+            resp = client.models.generate_content(
+                model=modelo,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(**cfg),
+            )
+            return resp.text.strip(), modelo
+        except Exception as e:
+            ultimo_error = f"{modelo}: {e}"
+            continue
+
+    raise RuntimeError(f"No se pudo obtener respuesta de Gemini. Último error: {ultimo_error}")
+
+
+# =========================================================
+# 5. MODO 1: CONSULTA NORMATIVA ESTRICTA
+# =========================================================
+def consultar_normativa_estricta(pregunta):
+    resultados, hay_sustento = buscar_hibrido_normativa(pregunta, top_k_final=5)
+    if not hay_sustento:
+        return (
+            "🚫 **ABSTENCIÓN AUTOMÁTICA (Sin sustento documental suficiente)**\n\n"
+            "No se encontraron artículos o numerales con relevancia suficiente dentro del corpus oficial cargado "
+            "para responder con certeza legal. Verifica si el tema corresponde a otra normativa fuera de Protección Civil CDMX."
+        )
+
+    contexto = ""
+    fuentes_md = "\n\n---\n### 📌 Evidencia recuperada (citas verificables)\n"
+    for i, r in enumerate(resultados, 1):
+        contexto += f"[FUENTE {i}] Documento: {r['fuente']} | Ref: {r['referencia']} | Pág: {r['pagina']}\nTexto: {r['texto']}\n\n"
+        fuentes_md += f"- **[{i}] {r['fuente']}** — `{r['referencia']}`, pág. {r['pagina']} *(relevancia: {r['score']:.2f})*\n"
+
+    sys_prompt = (
+        "Eres un Auditor Normativo Estricto de Protección Civil en la Ciudad de México (Alcaldía Iztapalapa). "
+        "REGLAS INQUEBRANTABLES:\n"
+        "1. Responde ÚNICAMENTE usando la información explícita en las FUENTES proporcionadas.\n"
+        "2. Si las fuentes no responden exactamente la pregunta, responde literalmente: 'NO HAY SUSTENTO SUFICIENTE EN EL CORPUS CONSULTADO'.\n"
+        "3. Cita siempre el documento, artículo/numeral y número de página exacto entre corchetes, por ejemplo: [NOM-002-STPS-2010 | Pág. 8].\n"
+        "4. Incluye al menos una cita textual breve entre comillas extraída directamente de las fuentes.\n"
+        "5. Redacta en formato técnico claro: a) Sustento normativo exacto, b) Criterio de cumplimiento / medida correctiva."
+    )
+    user_prompt = f"CONSULTA DEL ANALISTA:\n{pregunta}\n\nFUENTES OFICIALES RECUPERADAS:\n{contexto}"
+    respuesta, modelo_usado = llamar_gemini(sys_prompt, user_prompt, json_mode=False)
+    return f"{respuesta}{fuentes_md}\n*Motor generativo: `{modelo_usado}` (temperatura 0.0)*"
+
+
+# =========================================================
+# 6. MODO 2: AUDITOR AUTOMÁTICO DE EXPEDIENTE PIPC (PDF)
+# =========================================================
+REQUISITOS_PIPC = [
+    {
+        "rubro": "1. Datos Generales y Clasificación de Riesgo",
+        "query_norma": "clasificación nivel de riesgo bajo mediano alto obligado a elaborar Programa Interno Protección Civil",
+        "query_pipc": "datos generales razón social giro superficie aforo clasificación nivel de riesgo mediano alto",
+    },
+    {
+        "rubro": "2. Unidad Interna de Protección Civil (UIPC) y Brigadas",
+        "query_norma": "integración acta constitutiva Unidad Interna de Protección Civil brigadas evacuación incendios primeros auxilios",
+        "query_pipc": "acta constitutiva unidad interna protección civil brigadas responsables nombres integrantes",
+    },
+    {
+        "rubro": "3. Prevención y Combate de Incendios (NOM-002-STPS)",
+        "query_norma": "extintores cada 200 metros cuadrados mantenimiento anual rutas evacuación 40 metros NOM-002-STPS-2010",
+        "query_pipc": "extintores polvo químico seco PQS recarga vigencia póliza mantenimiento detectores humo rutas evacuación",
+    },
+    {
+        "rubro": "4. Señalización y Avisos (NOM-003-SEGOB)",
+        "query_norma": "señales informativas precaución prohibición obligación protección civil NOM-003-SEGOB-2011",
+        "query_pipc": "señalización ruta evacuación punto reunión salida emergencia extintor zona menor riesgo NOM-003",
+    },
+    {
+        "rubro": "5. Instalaciones de Gas L.P. (NOM-004-SEDG)",
+        "query_norma": "instalaciones aprovechamiento gas LP recipientes tuberías dictamen hermeticidad NOM-004-SEDG-2004",
+        "query_pipc": "gas LP tanque estacionario cilindros dictamen unidad verificación tuberías regulador válvulas",
+    },
+    {
+        "rubro": "6. Capacitación y Simulacros",
+        "query_norma": "simulacros anuales capacitación brigadas constancias programa anual Protección Civil CDMX",
+        "query_pipc": "programa capacitación constancias brigadistas calendario simulacros hipótesis evaluación tiempos",
+    },
+    {
+        "rubro": "7. Carta de Responsabilidad / Corresponsabilidad ROPC",
+        "query_norma": "carta de responsabilidad corresponsabilidad Responsable Oficial de Protección Civil ROPC registro vigente",
+        "query_pipc": "carta responsabilidad corresponsabilidad ROPC registro número firma representante legal vigencia",
+    },
+]
+
+
+def crear_pipc_sintetico_bytes():
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_textbox(
+        pymupdf.Rect(50, 50, 550, 750),
+        (
+            "PROGRAMA INTERNO DE PROTECCION CIVIL (DOCUMENTO SINTETICO DE PRUEBA)\n\n"
+            "1. DATOS GENERALES DEL ESTABLECIMIENTO\n"
+            "Razon Social: Abarrotes y Bodega Oriente S.A. de C.V. (Ficticio)\n"
+            "Ubicacion: Alcaldia Iztapalapa, Ciudad de Mexico.\n"
+            "Superficie construida: 420 m2. Aforo maximo: 65 personas.\n"
+            "Clasificacion de riesgo: Mediano Riesgo conforme a cuestionario de la SGIRPC.\n\n"
+            "2. UNIDAD INTERNA DE PROTECCION CIVIL (UIPC)\n"
+            "Se cuenta con Acta Constitutiva de la UIPC integrada por Coordinador General y "
+            "brigadas de Evacuacion, Primeros Auxilios y Prevencion y Combate de Incendios (6 brigadistas).\n\n"
+            "3. EQUIPO CONTRA INCENDIO\n"
+            "El inmueble cuenta con 2 extintores de Polvo Quimico Seco (PQS) de 4.5 kg ubicados en bodega y caja.\n"
+            "Ultima fecha de recarga y mantenimiento registrada en factura anexa: 10 de enero de 2024 (VIGENCIA ANUAL).\n"
+            "Distancia maxima a ruta de evacuacion: 28 metros, libre de obstaculos."
+        ),
+        fontsize=11,
+        fontname="helv",
+    )
+    p2 = doc.new_page()
+    p2.insert_textbox(
+        pymupdf.Rect(50, 50, 550, 750),
+        (
+            "4. SENALIZACION DE PROTECCION CIVIL\n"
+            "Se instalaron senales fotoluminiscentes de Ruta de Evacuacion, Salida de Emergencia, "
+            "Punto de Reunion exterior, Zona de Menor Riesgo y ubicacion de Extintor conforme a NOM-003-SEGOB-2011.\n\n"
+            "5. CAPACITACION Y SIMULACROS\n"
+            "Se programa un simulacro anual de sismo en septiembre. No se anexan constancias vigentes de "
+            "capacitacion de las brigadas de combate contra incendios.\n\n"
+            "NOTA: El inmueble cuenta con cocina para empleados con tanque de Gas LP de 300 litros en azotea, "
+            "pero el dictamen de hermeticidad y cumplimiento de gas se encuentra en tramite.\n"
+            "No se incluye Carta de Corresponsabilidad firmada por ROPC en esta entrega."
+        ),
+        fontsize=11,
+        fontname="helv",
+    )
+    p3 = doc.new_page()
+    p3.insert_textbox(pymupdf.Rect(50, 50, 550, 100), "ANEXO PLANO", fontsize=11, fontname="helv")
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def auditar_expediente_pipc(pdf_bytes):
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    chunks_pipc = []
+    paginas_ilegibles = []
+
+    for i, page in enumerate(doc):
+        txt = limpiar_texto(page.get_text("text"))
+        if len(txt) < 60:
+            paginas_ilegibles.append(i + 1)
+        else:
+            for s in range(0, len(txt), 750):
+                chunks_pipc.append({"pagina": i + 1, "texto": txt[s : s + 900]})
+    total_pags = len(doc)
+    doc.close()
+
+    if not chunks_pipc:
+        return total_pags, paginas_ilegibles, None, (
+            f"🚨 **REVISIÓN MANUAL OBLIGATORIA**: El PDF ({total_pags} páginas) parece estar escaneado como imagen "
+            "sin texto seleccionable. Aplica OCR antes de auditar automáticamente."
+        )
+
+    vec_pipc = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
+    mat_pipc = vec_pipc.fit_transform([c["texto"] for c in chunks_pipc])
+
+    bloques_auditoria = []
+    pags_por_rubro = {}
+    fallback_norma = {}
+
+    for req in REQUISITOS_PIPC:
+        norma_res, _ = buscar_hibrido_normativa(req["query_norma"], top_k_final=2)
+        txt_norma = "\n".join(
+            [f"({n['fuente']}, {n['referencia']}, pág. {n['pagina']}): {n['texto'][:420]}" for n in norma_res]
+        )
+        fallback_norma[req["rubro"]] = norma_res[0]["fuente"] if norma_res else "N/A"
+
+        q_p = vec_pipc.transform([req["query_pipc"]])
+        sims = cosine_similarity(q_p, mat_pipc).flatten()
+        top_idx = np.argsort(sims)[::-1][:3]
+
+        evidencia_pipc = []
+        pags_detectadas = []
+        for idx_p in top_idx:
+            if sims[idx_p] > 0.04:
+                evidencia_pipc.append(f"[PIPC Pág. {chunks_pipc[idx_p]['pagina']}]: {chunks_pipc[idx_p]['texto'][:480]}")
+                pags_detectadas.append(str(chunks_pipc[idx_p]["pagina"]))
+
+        pags_por_rubro[req["rubro"]] = ", ".join(sorted(set(pags_detectadas))) if pags_detectadas else "No detectado"
+        txt_pipc = "\n".join(evidencia_pipc) if evidencia_pipc else "NO SE ENCONTRÓ MENCIÓN EN EL EXPEDIENTE DEL PIPC."
+
+        bloques_auditoria.append(
+            f"=== RUBRO: {req['rubro']} ===\n"
+            f"NORMATIVA OFICIAL:\n{txt_norma}\n"
+            f"EVIDENCIA EN PIPC:\n{txt_pipc}\n"
+        )
+
+    fecha_hoy = datetime.now().strftime("%Y-%m-%d")
+    sys_audit = (
+        "Eres un Auditor Técnico Estricto de Programas Internos de Protección Civil (PIPC) en CDMX. "
+        "Evalúa CADA UNO de los 7 rubros proporcionados comparando la EVIDENCIA EN PIPC contra la NORMATIVA OFICIAL. "
+        "No inventes datos que no estén en el texto. Revisa con rigor si las fechas de recarga, constancias o dictámenes "
+        f"están vencidos respecto a la fecha actual ({fecha_hoy}). "
+        "Devuelve ÚNICAMENTE un arreglo JSON válido con 7 objetos, cada uno con las claves exactas: "
+        '"rubro", "estatus" (solo "CUMPLE", "PARCIAL / VENCIDO" o "FALTANTE"), '
+        '"hallazgo" (máximo 2 líneas citando pág. del PIPC y fechas si aplica) y '
+        '"base_legal" (documento y artículo/numeral exacto de la normativa proporcionada).'
+    )
+
+    raw_json, modelo_usado = llamar_gemini(sys_audit, "\n\n".join(bloques_auditoria), json_mode=True)
+    limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json.strip())
+    datos = json.loads(limpio)
+    if isinstance(datos, dict):
+        datos = next((v for v in datos.values() if isinstance(v, list)), [])
+
+    filas = []
+    for i, req in enumerate(REQUISITOS_PIPC):
+        item = datos[i] if i < len(datos) and isinstance(datos[i], dict) else {}
+        filas.append(
+            {
+                "Rubro Auditado": req["rubro"],
+                "Estatus": str(item.get("estatus", "REVISAR")).strip(),
+                "Págs. PIPC": pags_por_rubro.get(req["rubro"], "No detectado"),
+                "Hallazgo Técnico": str(item.get("hallazgo", "Sin detalle")).strip(),
+                "Fundamento Legal": str(item.get("base_legal", fallback_norma[req["rubro"]])).strip(),
+            }
+        )
+
+    nota = (
+        f"💡 *Control humano (Human-in-the-Loop): Pre-dictamen técnico generado con `{modelo_usado}`. "
+        "La resolución administrativa oficial requiere validación y firma del analista de Protección Civil.*"
+    )
+    return total_pags, paginas_ilegibles, pd.DataFrame(filas), nota
+
+
+# =========================================================
+# 7. INTERFAZ STREAMLIT (24/7 GRATIS)
+# =========================================================
+st.title("🛡️ Auditor Normativo Estricto (RAG Verificable)")
+st.caption("Protección Civil CDMX / Alcaldía Iztapalapa · Motor Híbrido (BM25 + TF-IDF + Gemini Embedding Reranker + Gemini API)")
+
+with st.expander(f"📚 Corpus oficial activo ({len(docs_activos)}/{len(DOCUMENTOS_OFICIALES)} documentos · {len(norma_chunks)} fragmentos)", expanded=False):
+    for d in docs_activos:
+        st.markdown(f"- ✅ **{d['etiqueta']}**")
+
+if not API_KEY:
+    st.error("⚠️ Falta configurar `GEMINI_API_KEY` en **Settings → Secrets** de Streamlit Community Cloud.")
+
+tab1, tab2 = st.tabs(["📋 Auditar Expediente PIPC (PDF)", "⚖️ Consulta Normativa Estricta"])
+
+with tab1:
+    st.write("Sube un PDF de un PIPC (anonimizado o sintético) para generar su **Matriz de Cumplimiento** con citas legales y alertas de páginas ilegibles.")
+    col1, col2 = st.columns([2, 1])
+    with col1:
+        archivo = st.file_uploader("Subir PIPC en PDF", type=["pdf"])
+    with col2:
+        st.write("")
+        st.write("")
+        btn_auditar = st.button("🔍 Auditar PDF Subido", type="primary", use_container_width=True)
+        btn_prueba = st.button("🧪 Probar con PIPC Sintético", use_container_width=True)
+
+    pdf_a_procesar = None
+    if btn_auditar:
+        if archivo is None:
+            st.warning("Primero sube un archivo PDF o usa el botón de PIPC Sintético.")
+        else:
+            pdf_a_procesar = archivo.read()
+    elif btn_prueba:
+        pdf_a_procesar = crear_pipc_sintetico_bytes()
+
+    if pdf_a_procesar is not None:
+        with st.spinner("⚖️ Cruzando expediente contra la normativa oficial CDMX y NOMs..."):
+            try:
+                total_pags, ilegibles, df_res, nota = auditar_expediente_pipc(pdf_a_procesar)
+                st.subheader(f"📋 Reporte de Auditoría PIPC ({total_pags} páginas analizadas)")
+                if ilegibles:
+                    st.warning(
+                        f"⚠️ **ALERTA OCR — REVISIÓN MANUAL OBLIGATORIA EN PÁGINAS:** `{ilegibles}` "
+                        "(bajo texto extraíble; posibles anexos escaneados, planos o firmas)."
+                    )
+                else:
+                    st.success("✅ Todas las páginas contienen texto digital legible.")
+
+                if df_res is not None:
+                    st.dataframe(df_res, use_container_width=True, hide_index=True)
+                st.info(nota)
+            except Exception as e:
+                st.error(f"⚠️ Error al ejecutar la auditoría: {e}")
+
+with tab2:
+    st.write("Escribe un hallazgo de campo o duda jurídica. El sistema responderá **solo con base en la normativa oficial cargada**.")
+    ejemplos = [
+        "¿Qué requisitos establece la NOM-002-STPS-2010 sobre la cantidad de extintores por superficie y distancia máxima a la ruta de evacuación?",
+        "¿Cuándo está obligado un establecimiento mercantil o industria en CDMX a contar con Dictamen Técnico de prevención de incendios de Bomberos?",
+        "¿Qué distancia mínima debe existir entre la boca de toma de Gas LP y una flama o fuente de ignición según la NOM-004-SEDG-2004?",
+        "¿Cuál es la multa por estacionarse en doble fila en Monterrey?",
+    ]
+    ej_col = st.selectbox("O elige una consulta de ejemplo:", ["(Escribir mi propia consulta)"] + ejemplos)
+    valor_inicial = "" if ej_col == "(Escribir mi propia consulta)" else ej_col
+
+    pregunta = st.text_area(
+        "Consulta técnica o hallazgo de inspección",
+        value=valor_inicial,
+        placeholder="Ej. ¿Cada cuántos metros cuadrados debe colocarse un extintor?",
+        height=100,
+    )
+    if st.button("⚖️ Consultar Normativa", type="primary"):
+        if not pregunta.strip():
+            st.warning("Escribe una consulta antes de buscar.")
+        else:
+            with st.spinner("🔎 Buscando artículos y verificando sustento legal..."):
+                try:
+                    st.markdown(consultar_normativa_estricta(pregunta))
+                except Exception as e:
+                    st.error(f"⚠️ Error de conexión con la API: {e}")
