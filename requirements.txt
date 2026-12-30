@@ -1,0 +1,9 @@
+streamlit
+google-genai
+pymupdf
+rank-bm25
+scikit-learn
+curl_cffi
+requests
+pandas
+numpy
